@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pipeline Parallelism utils for V2 Model Runner."""
 
+import os
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -10,17 +12,20 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+logger = init_logger(__name__)
 
 
 @dataclass
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
 
-    event: torch.cuda.Event
+    event: torch.cuda.Event | None  # None until a deferred receive is posted
 
     sampled_tokens: torch.Tensor  # [num_reqs, sample_len]
     num_sampled: torch.Tensor  # [num_reqs]
@@ -85,6 +90,23 @@ class PPHandler:
             deque() if self.is_last_rank else deque([None] * ring_depth)
         )
 
+        # Experimental: post the sampled-token recv only after the next forward is
+        # launched, so it is not active on the device during that forward (an
+        # eager forward after a graph replay ran ~2x slower with it pending).
+        # The last rank's broadcast blocks the host until this recv is posted, so
+        # `flush_deferred_recv` must run before anything that waits on the last rank.
+        self.late_recv = (
+            not self.is_last_rank
+            and ring_depth > 1
+            and os.environ.get("VLLM_XPU_PP_LATE_RECV", "0") == "1"
+        )
+        self._deferred_recv: Callable[[], None] | None = None
+        if not self.is_last_rank:
+            logger.info(
+                "PP sampled-token recv deferred until after next forward: %s",
+                self.late_recv,
+            )
+
         # Per req-index generation counter, incremented every time a request
         # index is freed in RequestStats. Used for invalidating freed req data
         # between PP decodes.
@@ -100,6 +122,12 @@ class PPHandler:
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
+
+    def flush_deferred_recv(self) -> None:
+        """Post the deferred sampled-token recv, if any."""
+        post, self._deferred_recv = self._deferred_recv, None
+        if post is not None:
+            post()
 
     def _sample_len(self, input_batch: InputBatch) -> int:
         # Width of the sampled-token broadcast. Must be the same on all ranks.
@@ -153,6 +181,8 @@ class PPHandler:
             idx_mapping_np = np.where(exclude_mask, -1, slot.idx_mapping_np)
             idx_mapping = async_tensor_h2d(idx_mapping_np, device=self.device)
 
+        if slot.event is None:
+            self.flush_deferred_recv()
         self.main_stream.wait_event(slot.event)
         return dict(
             sampled_tokens=slot.sampled_tokens,
@@ -188,37 +218,26 @@ class PPHandler:
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
         num_reqs = input_batch.num_reqs
+        sample_len = self._sample_len(input_batch)
         with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_stream(self.main_stream)
-            sample_len = self._sample_len(input_batch)
             sampled_tokens = torch.empty(
                 num_reqs, sample_len, dtype=torch.int64, device=self.device
             )
             combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
-            torch.distributed.broadcast(
-                sampled_tokens, src=self.last_rank, group=self.broadcast_group
-            )
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
-            )
             draft_tokens = None
             if recv_drafts:
                 draft_tokens = sampled_tokens.new_empty(
                     num_reqs, self.num_speculative_steps
                 )
-                torch.distributed.broadcast(
-                    draft_tokens, src=self.last_rank, group=self.broadcast_group
-                )
-            event = self.broadcast_stream.record_event()
-            num_sampled, num_rejected = combined.unbind(dim=0)
-            # Must record_stream since these were allocated on broadcast stream but
-            # later used on the main stream.
-            sampled_tokens.record_stream(self.main_stream)
-            combined.record_stream(self.main_stream)
-            if draft_tokens is not None:
-                draft_tokens.record_stream(self.main_stream)
-        self.queue[-1] = PendingRecv(
-            event,
+        num_sampled, num_rejected = combined.unbind(dim=0)
+        # Must record_stream since these were allocated on broadcast stream but
+        # later used on the main stream.
+        sampled_tokens.record_stream(self.main_stream)
+        combined.record_stream(self.main_stream)
+        if draft_tokens is not None:
+            draft_tokens.record_stream(self.main_stream)
+        pending = PendingRecv(
+            None,
             sampled_tokens,
             num_sampled,
             num_rejected,
@@ -228,6 +247,29 @@ class PPHandler:
             gen_at_receive_np,
             draft_tokens,
         )
+
+        def post() -> None:
+            with torch.cuda.stream(self.broadcast_stream):
+                self.broadcast_stream.wait_stream(self.main_stream)
+                torch.distributed.broadcast(
+                    sampled_tokens, src=self.last_rank, group=self.broadcast_group
+                )
+                torch.distributed.broadcast(
+                    combined, src=self.last_rank, group=self.broadcast_group
+                )
+                if draft_tokens is not None:
+                    torch.distributed.broadcast(
+                        draft_tokens, src=self.last_rank, group=self.broadcast_group
+                    )
+                pending.event = self.broadcast_stream.record_event()
+
+        self.queue[-1] = pending
+        # Recvs must be posted in step order to match the last rank's broadcasts.
+        self.flush_deferred_recv()
+        if self.late_recv:
+            self._deferred_recv = post
+        else:
+            post()
         return bool(need_sampled_mask.all())
 
     def broadcast(
@@ -245,22 +287,59 @@ class PPHandler:
 
         assert sampled_token_ids.dtype == torch.int64
         self.sampled_tokens_broadcast = True
+        pp_rank = get_pp_group().rank_in_group
+        logger.debug(
+            "PP sampled-token broadcast start: pp_rank=%d last_rank=%d "
+            "requests=%d sampled_shape=%s device=%s",
+            pp_rank,
+            self.last_rank,
+            input_batch.num_reqs,
+            tuple(sampled_token_ids.shape),
+            self.device,
+        )
 
         if current_platform.is_xpu():
+            #logger.info("PP sampled-token broadcast: pp_rank=%d XPU sync start", pp_rank)
             self.main_stream.synchronize()
+            #logger.info("PP sampled-token broadcast: pp_rank=%d XPU sync done", pp_rank)
 
         with torch.cuda.stream(self.broadcast_stream):
+            #logger.info(
+            #     "PP sampled-token broadcast: pp_rank=%d wait_stream start", pp_rank
+            # )
             self.broadcast_stream.wait_stream(self.main_stream)
+            #logger.info(
+            #     "PP sampled-token broadcast: pp_rank=%d wait_stream enqueued",
+            #     pp_rank,
+            # )
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
+            logger.debug(
+                "PP sampled-token broadcast: pp_rank=%d sampled tensor start "
+                "shape=%s",
+                pp_rank,
+                tuple(sampled_token_ids.shape),
+            )
             torch.distributed.broadcast(
                 sampled_token_ids.contiguous(),
                 src=self.last_rank,
                 group=self.broadcast_group,
             )
+            logger.debug(
+                "PP sampled-token broadcast: pp_rank=%d sampled tensor done",
+                pp_rank,
+            )
             combined = torch.stack((num_sampled, num_rejected), dim=0)
+            logger.debug(
+                "PP sampled-token broadcast: pp_rank=%d counts start shape=%s",
+                pp_rank,
+                tuple(combined.shape),
+            )
             torch.distributed.broadcast(
                 combined, src=self.last_rank, group=self.broadcast_group
+            )
+            logger.debug(
+                "PP sampled-token broadcast: pp_rank=%d counts done", pp_rank
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
