@@ -288,58 +288,22 @@ class PPHandler:
         assert sampled_token_ids.dtype == torch.int64
         self.sampled_tokens_broadcast = True
         pp_rank = get_pp_group().rank_in_group
-        logger.debug(
-            "PP sampled-token broadcast start: pp_rank=%d last_rank=%d "
-            "requests=%d sampled_shape=%s device=%s",
-            pp_rank,
-            self.last_rank,
-            input_batch.num_reqs,
-            tuple(sampled_token_ids.shape),
-            self.device,
-        )
 
         if current_platform.is_xpu():
-            #logger.info("PP sampled-token broadcast: pp_rank=%d XPU sync start", pp_rank)
             self.main_stream.synchronize()
-            #logger.info("PP sampled-token broadcast: pp_rank=%d XPU sync done", pp_rank)
 
         with torch.cuda.stream(self.broadcast_stream):
-            #logger.info(
-            #     "PP sampled-token broadcast: pp_rank=%d wait_stream start", pp_rank
-            # )
             self.broadcast_stream.wait_stream(self.main_stream)
-            #logger.info(
-            #     "PP sampled-token broadcast: pp_rank=%d wait_stream enqueued",
-            #     pp_rank,
-            # )
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
-            logger.debug(
-                "PP sampled-token broadcast: pp_rank=%d sampled tensor start "
-                "shape=%s",
-                pp_rank,
-                tuple(sampled_token_ids.shape),
-            )
             torch.distributed.broadcast(
                 sampled_token_ids.contiguous(),
                 src=self.last_rank,
                 group=self.broadcast_group,
             )
-            logger.debug(
-                "PP sampled-token broadcast: pp_rank=%d sampled tensor done",
-                pp_rank,
-            )
             combined = torch.stack((num_sampled, num_rejected), dim=0)
-            logger.debug(
-                "PP sampled-token broadcast: pp_rank=%d counts start shape=%s",
-                pp_rank,
-                tuple(combined.shape),
-            )
             torch.distributed.broadcast(
                 combined, src=self.last_rank, group=self.broadcast_group
-            )
-            logger.debug(
-                "PP sampled-token broadcast: pp_rank=%d counts done", pp_rank
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
