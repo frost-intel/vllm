@@ -979,25 +979,25 @@ class Worker(WorkerBase):
 
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
-        logger.info("Starting kernel_warmup().")
+        logger.debug("Starting kernel_warmup().")
         kernel_warmup(self)
-        logger.info("kernel_warmup() finished.")
+        logger.debug("kernel_warmup() finished.")
 
         if self.use_v2_model_runner:  # noqa: SIM102
             if self.vllm_config.kernel_config.enable_jit_warmup:
                 # A workspace resize after capture frees what the graphs point at.
-                logger.info("Starting scheduler-style GPU warmup forwards.")
+                logger.debug("Starting scheduler-style GPU warmup forwards.")
                 warmup_kernels(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )
-                logger.info("Scheduler-style GPU warmup forwards finished.")
+                logger.debug("Scheduler-style GPU warmup forwards finished.")
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            logger.info("Starting GPU model graph capture.")
+            logger.debug("Starting GPU model graph capture.")
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
-            logger.info("GPU model graph capture finished.")
+            logger.debug("GPU model graph capture finished.")
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
