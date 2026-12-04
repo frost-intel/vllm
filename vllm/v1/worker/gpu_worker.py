@@ -979,19 +979,25 @@ class Worker(WorkerBase):
 
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
+        logger.debug("Starting kernel_warmup().")
         kernel_warmup(self)
+        logger.debug("kernel_warmup() finished.")
 
         if self.use_v2_model_runner:  # noqa: SIM102
             if self.vllm_config.kernel_config.enable_jit_warmup:
                 # A workspace resize after capture frees what the graphs point at.
+                logger.debug("Starting scheduler-style GPU warmup forwards.")
                 warmup_kernels(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )
+                logger.debug("Scheduler-style GPU warmup forwards finished.")
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
+            logger.debug("Starting GPU model graph capture.")
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+            logger.debug("GPU model graph capture finished.")
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
@@ -1336,24 +1342,60 @@ class Worker(WorkerBase):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
+        #logger.info("GPU model execute prev step send start:")
+        handle_start = time.perf_counter()
         if self._pp_send_work:
             for handle in self._pp_send_work:
                 handle.wait()
             self._pp_send_work = []
+        handle_end = time.perf_counter()
+        logger.debug(
+            "GPU model execute prev step send done: pp_rank=%d tp_rank=%d "
+            "scheduled_tokens=%d num_reqs=%d elapsed_ms=%.3f",
+            get_pp_group().rank_in_group,
+            get_tp_group().rank_in_group,
+            scheduler_output.total_num_scheduled_tokens,
+            len(scheduler_output.num_scheduled_tokens),
+            (handle_end - handle_start) * 1000,
+        )
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        if not forward_pass:
+            self._flush_pp_recv()
         if forward_pass and not get_pp_group().is_first_rank:
+            irecv_meta_start = time.perf_counter()
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
                 )
             )
+            irecv_meta_end = time.perf_counter()
+            logger.debug(
+                "GPU model irecv metadata done: pp_rank=%d tp_rank=%d "
+                "scheduled_tokens=%d num_reqs=%d elapsed_ms=%.3f",
+                get_pp_group().rank_in_group,
+                get_tp_group().rank_in_group,
+                scheduler_output.total_num_scheduled_tokens,
+                len(scheduler_output.num_scheduled_tokens),
+                (irecv_meta_end - irecv_meta_start) * 1000,
+            )
             assert tensor_dict is not None
+            irecv_comm_start = time.perf_counter()
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
                 comm_handles=comm_handles,
                 comm_postprocess=comm_postprocess,
+            )
+            irecv_comm_end = time.perf_counter()
+            logger.debug(
+                "GPU model irecv comms done: pp_rank=%d tp_rank=%d "
+                "scheduled_tokens=%d num_reqs=%d elapsed_ms=%.3f",
+                get_pp_group().rank_in_group,
+                get_tp_group().rank_in_group,
+                scheduler_output.total_num_scheduled_tokens,
+                len(scheduler_output.num_scheduled_tokens),
+                (irecv_comm_end - irecv_comm_start) * 1000,
             )
 
         with self.annotate_profile(scheduler_output):
@@ -1381,15 +1423,35 @@ class Worker(WorkerBase):
         # Non-blocking send of the intermediate tensors. The metadata handle
         # is reaped lazily by the GroupCoordinator; the device handles are
         # waited at the top of the next step.
+        # The last rank blocks on the deferred sampled-token recv, so post it before
+        # the send, which that rank's next receive waits on.
+        self._flush_pp_recv()
+        isend_start = time.perf_counter()
         handles = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=get_tp_group(),
         )
         self._pp_send_work = handles[1:]
+        isend_end = time.perf_counter()
+    
+        logger.debug(
+            "GPU model isend done: pp_rank=%d tp_rank=%d "
+            "scheduled_tokens=%d num_reqs=%d elapsed_ms=%.3f",
+            get_pp_group().rank_in_group,
+            get_tp_group().rank_in_group,
+            scheduler_output.total_num_scheduled_tokens,
+            len(scheduler_output.num_scheduled_tokens),
+            (isend_end - isend_start) * 1000,
+        )
 
         if self.use_v2_model_runner and self.model_runner.is_pooling_model:
             return self.model_runner.pool()  # type: ignore
         return None
+
+    def _flush_pp_recv(self) -> None:
+        handler = getattr(self.model_runner, "pp_handler", None)
+        if handler is not None:
+            handler.flush_deferred_recv()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
