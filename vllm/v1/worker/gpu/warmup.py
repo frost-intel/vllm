@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any
@@ -233,18 +234,26 @@ def warmup_kernels(
     adaptive_sampling = (
         rejection_sampler is not None and rejection_sampler.enable_adaptive_verification
     )
+    logger.debug(
+        "Starting scheduler-style warmup passes (speculative_steps=%d).",
+        model_runner.num_speculative_steps,
+    )
     if adaptive_sampling:
         assert rejection_sampler is not None
         rejection_sampler.enable_adaptive_verification = False
     try:
+        logger.debug("Starting scheduler-style warmup pass (greedy=False).")
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
+        logger.debug("Scheduler-style warmup pass finished (greedy=False).")
         # All PP ranks must run the same forwards to match sends and receives.
         if model_runner.speculative_config is not None:
             # Greedy batches skip logits processing, so rejection kernels
             # also see model-dtype logits instead of FP32.
+            logger.debug("Starting scheduler-style warmup pass (greedy=True).")
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+            logger.debug("Scheduler-style warmup pass finished (greedy=True).")
     finally:
         model_runner.adaptive_verification = adaptive_verification
         if adaptive_sampling:
@@ -305,6 +314,16 @@ def _warmup_kernels(
         model_runner.scheduler_config.max_num_seqs,
         model_runner.scheduler_config.max_num_batched_tokens
         // max(prompt_len, decode_query_len),
+    )
+    logger.debug(
+        "Preparing scheduler-style warmup (greedy=%s, requests=%d, prompt_tokens=%d, "
+        "decode_query_len=%d, decode_steps=%d, speculative_steps=%d).",
+        greedy,
+        num_reqs,
+        prompt_len,
+        decode_query_len,
+        num_decode_steps,
+        num_spec_steps,
     )
     block_tables = getattr(model_runner, "block_tables", None)
     null_blocks = block_tables is not None and (
@@ -372,7 +391,14 @@ def _warmup_kernels(
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)
+    stage_start = time.perf_counter()
+    logger.debug("Warmup greedy=%s: starting prefill model forward.", greedy)
     worker_execute_model(prefill_output)
+    logger.debug(
+        "Warmup greedy=%s: prefill model forward finished in %.2fs.",
+        greedy,
+        time.perf_counter() - stage_start,
+    )
 
     if not model_runner.is_pooling_model:
         # Warm up sampler and perform a decode step for non-pooling models.
@@ -392,13 +418,22 @@ def _warmup_kernels(
                 structured_output_request_ids=req_ids, grammar_bitmask=grammar_bitmask
             )
 
+        stage_start = time.perf_counter()
+        logger.debug("Warmup greedy=%s: starting prefill sampling.", greedy)
         worker_sample_tokens(grammar_output)
+        logger.debug(
+            "Warmup greedy=%s: prefill sampling finished in %.2fs.",
+            greedy,
+            time.perf_counter() - stage_start,
+        )
 
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
         req_blocks = [list(prefill_block_counts) for _ in range(num_reqs)]
 
-        def _run_decode_step(indices: list[int], spec_flags: list[bool]) -> None:
+        def _run_decode_step(
+            step_index: int, indices: list[int], spec_flags: list[bool]
+        ) -> None:
             """Decode `indices`, spec-decoding the ones flagged in `spec_flags`."""
             cached_req_data = CachedRequestData.make_empty()
             cached_req_data.req_ids = [req_ids[i] for i in indices]
@@ -434,8 +469,39 @@ def _warmup_kernels(
                 step_num_scheduled_tokens.values()
             )
 
+            stage_start = time.perf_counter()
+            logger.debug(
+                "Warmup greedy=%s: starting decode forward %d/%d "
+                "(requests=%d, speculative=%s).",
+                greedy,
+                step_index,
+                len(decode_steps),
+                len(indices),
+                any(spec_flags),
+            )
             worker_execute_model(decode_output)
+            logger.debug(
+                "Warmup greedy=%s: decode forward %d/%d finished in %.2fs.",
+                greedy,
+                step_index,
+                len(decode_steps),
+                time.perf_counter() - stage_start,
+            )
+            stage_start = time.perf_counter()
+            logger.debug(
+                "Warmup greedy=%s: starting decode sampling %d/%d.",
+                greedy,
+                step_index,
+                len(decode_steps),
+            )
             worker_sample_tokens(None)
+            logger.debug(
+                "Warmup greedy=%s: decode sampling %d/%d finished in %.2fs.",
+                greedy,
+                step_index,
+                len(decode_steps),
+                time.perf_counter() - stage_start,
+            )
 
             for i, use_spec in zip(indices, spec_flags):
                 req_computed[i] += decode_query_len if use_spec else 1
@@ -464,13 +530,20 @@ def _warmup_kernels(
         elif use_spec_decode:
             decode_steps.append(([0], [False]))
 
-        for step_indices, step_spec_flags in decode_steps:
-            _run_decode_step(step_indices, step_spec_flags)
+        for step_index, (step_indices, step_spec_flags) in enumerate(decode_steps, 1):
+            _run_decode_step(step_index, step_indices, step_spec_flags)
 
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
+    stage_start = time.perf_counter()
+    logger.debug("Warmup greedy=%s: starting cleanup forward.", greedy)
     worker_execute_model(cleanup_output)
+    logger.debug(
+        "Warmup greedy=%s: cleanup forward finished in %.2fs.",
+        greedy,
+        time.perf_counter() - stage_start,
+    )
     model_runner.kv_connector.set_disabled(False)
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
