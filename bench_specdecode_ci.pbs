@@ -206,6 +206,7 @@ run_arm() {
     --attention-backend "$ATTENTION"
     --moe-backend "$MOE"
     --enforce-eager
+    --enable-logging-iteration-details
   )
   local bench_args=(
     --engine auto
