@@ -53,7 +53,7 @@ else
 fi
 set -u
 
-BENCH_SCRIPT=${BENCH_SCRIPT:-${PBS_O_WORKDIR:-$PWD}/bench_metrics_specbench.py}
+BENCH_SCRIPT=${BENCH_SCRIPT:-/mnt/scratch/dkarkada/spec_decode_bench_script/bench_metrics_specbench.py}
 NODE_SCRIPT=$VLLM_DIR/bench_ladder_node.sh
 MODEL=${MODEL:-/mnt/aimod/aicoe/models/DeepSeek-V3/}
 SPEC_BENCH_PATH=${SPEC_BENCH_PATH:-/mnt/scratch/dkarkada/datasets/specbench/question.jsonl}
