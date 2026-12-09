@@ -30,7 +30,7 @@ else
   CI_REPO=${CI_REPO:-/home/jsasswis/vllm_ci/frameworks.ai.infrastructure.pytorch.distributed}
   BUNDLE=/mnt/scratch/pytorch_distributed_workspace/gha_workspace/vllm_builds/$CI_BUILD_TAG
   export ONEAPI_VERSION=$(awk '/^oneAPI:/{sub("dle/","",$2); print $2; exit}' "$BUNDLE/INFO.txt")
-  export GPU_DRIVER_MODULE=graphics-compute-runtime/15sp4/hotfix_agama-ci-devel-1146.59
+  export GPU_DRIVER_MODULE=graphics-compute-runtime/15sp4/agama-ci-devel-1257
   export MPI_MODULE=mpich/nope/5.0.0.aurora_test.3c70a61 PTI_MODULE=pti-gpu
   export AURORA_MODULEROOT=/opt/aurora/26.181.0/modulefiles ONEAPI_RELEASE_FROM=oneapi/release/2025.3.1
   export ONEAPI_RELEASE_TO=oneapi/release/2026.1.0
@@ -56,11 +56,11 @@ set -u
 BENCH_SCRIPT=${BENCH_SCRIPT:-${PBS_O_WORKDIR:-$PWD}/bench_metrics_specbench.py}
 NODE_SCRIPT=$VLLM_DIR/bench_ladder_node.sh
 MODEL=${MODEL:-/mnt/aimod/aicoe/models/DeepSeek-V3/}
-SPEC_BENCH_PATH=${SPEC_BENCH_PATH:-/mnt/aimod/dkarkada/spec_decoding/question.jsonl}
+SPEC_BENCH_PATH=${SPEC_BENCH_PATH:-/mnt/scratch/dkarkada/datasets/specbench/question.jsonl}
 SPEC_BENCH_CATEGORY=${SPEC_BENCH_CATEGORY:-coding}
 SPECULATIVE_CONFIG=${SPECULATIVE_CONFIG:-'{"method":"mtp","num_speculative_tokens":1}'}
 ARMS=${ARMS:-"baseline specdecode"}
-LAYOUT=${LAYOUT:-outer_pp}
+LAYOUT=${LAYOUT:-tp8_pp2}
 CONCURRENCIES=${CONCURRENCIES:-128}
 CONCURRENCIES=${CONCURRENCIES//+/,}
 OSL=${OSL:-256}
@@ -86,7 +86,7 @@ trap 'status=$?; if ((status != 0)); then printf "FAILED status=%d\n" "$status";
 trap 'status=$?; printf "ERROR status=%d line=%d command=%s\n" "$status" "$LINENO" "$BASH_COMMAND"' ERR
 echo "setup start=$(date -Is) job=$PBS_JOBID host=$(hostname -f 2>/dev/null || hostname)"
 echo "workspace=${PBS_O_WORKDIR:-$PWD} vllm_dir=$VLLM_DIR bench_script=$BENCH_SCRIPT node_script=$NODE_SCRIPT"
-for path in "$VLLM_DIR" "$VLLM_SOURCE" "$VLLM_SOURCE/vllm/__init__.py" "$BENCH_SCRIPT" "$NODE_SCRIPT" "$SPEC_BENCH_PATH"; do
+for path in "$VLLM_DIR" "$BENCH_SCRIPT" "$NODE_SCRIPT" "$SPEC_BENCH_PATH"; do
   if [[ ! -r $path ]]; then
     echo "ABORT: required path is missing or unreadable: $path"
     exit 1
