@@ -242,9 +242,11 @@ def _compute_local_logits_stats_kernel(
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
 
-    if _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits):
-        # Max/argmax and summed exponentials are not needed.
-        return
+    # Max/argmax and summed exponentials are not needed for bonus rows. Do not
+    # return early: the reductions below need every work-item of the program
+    # (an early return before a work-group reduction hangs on Intel XPU), so
+    # bonus rows run the same code and their stores are masked off.
+    keep = ~_is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits)
 
     draft_step_idx = tl.load(expanded_local_pos_ptr + logit_idx)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
@@ -268,10 +270,12 @@ def _compute_local_logits_stats_kernel(
             + logit_idx * target_local_argmax_stride
             + block_idx,
             token_id,
+            mask=keep,
         )
         tl.store(
             target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
             value,
+            mask=keep,
         )
     else:
         # Get local target max and summed exponentials.
@@ -284,12 +288,14 @@ def _compute_local_logits_stats_kernel(
         tl.store(
             target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
             target_max,
+            mask=keep,
         )
         tl.store(
             target_local_sumexp_ptr
             + logit_idx * target_local_sumexp_stride
             + block_idx,
             target_sumexp,
+            mask=keep,
         )
         if HAS_DRAFT_LOGITS:
             # Get local draft max and summed exponentials. draft_logits is
@@ -300,7 +306,7 @@ def _compute_local_logits_stats_kernel(
                     + req_state_idx * draft_logits_stride_0
                     + draft_step_idx * draft_logits_stride_1
                     + block_offsets,
-                    mask=mask,
+                    mask=mask & keep,
                     other=float("-inf"),
                 ).to(tl.float32)
                 / temp
@@ -309,12 +315,14 @@ def _compute_local_logits_stats_kernel(
             tl.store(
                 draft_local_max_ptr + logit_idx * draft_local_max_stride + block_idx,
                 draft_max,
+                mask=keep,
             )
             tl.store(
                 draft_local_sumexp_ptr
                 + logit_idx * draft_local_sumexp_stride
                 + block_idx,
                 draft_sumexp,
+                mask=keep,
             )
 
 
@@ -861,10 +869,10 @@ def _resample_kernel(
 
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_bonus = resample_token_idx == end_idx - 1
-    if temp == 0.0 and not is_bonus:
-        # Greedy + non-bonus token. No resampling needed because
-        # the target argmax is already in the sampled tensor.
-        return
+    # Greedy + non-bonus token: no resampling needed because the target argmax
+    # is already in the sampled tensor. Do not return early before the argmax
+    # reduction (hangs on Intel XPU); mask the stores off instead.
+    keep = (temp != 0.0) | is_bonus
 
     rejected_draft_token = tl.load(
         draft_sampled_ptr + resample_token_idx + 1,
@@ -914,7 +922,7 @@ def _resample_kernel(
                 + req_state_idx * draft_logits_stride_0
                 + resample_idx * draft_logits_stride_1
                 + block,
-                mask=mask,
+                mask=mask & keep,
                 other=float("-inf"),
             ).to(tl.float32)
             / temp
@@ -1008,10 +1016,12 @@ def _resample_kernel(
         + req_idx * resampled_local_argmax_stride
         + block_idx,
         token_id,
+        mask=keep,
     )
     tl.store(
         resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
         value,
+        mask=keep,
     )
 
 
@@ -1407,5 +1417,11 @@ def rejection_sample(
         expanded_idx_mapping,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        # One warp per request. With more warps, the warps of a program share the
+        # tl.argmax reduction (a work-group barrier) and race on num_sampled[req]
+        # (every warp loads it, one thread stores the increment). On Intel XPU that
+        # intermittently faults or hangs; a single warp has neither, and 128 blocks
+        # per request are plenty for one warp.
+        num_warps=1,
     )
     return sampled, num_sampled
